@@ -1,1 +1,184 @@
+name: Build Bundle Tweaks
+on:
+  push:
+    paths: [".github/workflows/build.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.8.2
+      - name: Write the mod files
+        run: |
+          mkdir -p src/main/java/com/bundletweaks/mixin src/main/resources
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+            repositories {
+              maven { url = 'https://maven.fabricmc.net/' }
+              mavenCentral()
+              gradlePluginPortal()
+            }
+          }
+          rootProject.name = 'bundle-tweaks'
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3G
+          version=1.0.0
+          group=com.bundletweaks
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'net.fabricmc.fabric-loom-remap' version '1.19-SNAPSHOT'
+          }
+          dependencies {
+            minecraft 'com.mojang:minecraft:1.21.11'
+            mappings loom.officialMojangMappings()
+            modImplementation 'net.fabricmc:fabric-loader:0.20.1'
+            modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.7+1.21.11'
+          }
+          processResources {
+            def modVersion = project.version
+            inputs.property 'version', modVersion
+            filesMatching('fabric.mod.json') {
+              expand 'version': modVersion
+            }
+          }
+          tasks.withType(JavaCompile).configureEach {
+            it.options.release = 21
+          }
+          EOF
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "bundle_tweaks",
+            "version": "${version}",
+            "name": "Bundle Tweaks",
+            "description": "Allows You To Take Stuff From Bundels Without Unzipping the Bundel One By One",
+            "environment": "*",
+            "entrypoints": { "main": ["com.bundletweaks.BundleTweaks"] },
+            "mixins": ["bundle_tweaks.mixins.json"],
+            "depends": { "fabricloader": ">=0.20.1", "minecraft": "~1.21.11", "java": ">=21", "fabric-api": "*" }
+          }
+          EOF
+          cat > src/main/resources/bundle_tweaks.mixins.json <<'EOF'
+          {
+            "required": true,
+            "minVersion": "0.8",
+            "package": "com.bundletweaks.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "mixins": ["EntityMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+          cat > src/main/java/com/bundletweaks/BundleTweaks.java <<'EOF'
+          package com.bundletweaks;
 
+          import com.google.gson.Gson;
+          import com.google.gson.JsonObject;
+          import com.mojang.brigadier.arguments.FloatArgumentType;
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.commands.Commands;
+          import net.minecraft.network.chat.Component;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          public class BundleTweaks implements ModInitializer {
+            static final float MIN = 0.1f, MAX = 5.0f;
+            static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("bundle_tweaks.json");
+            static volatile float size = 1.0f;
+
+            public static float getSize() { return size; }
+
+            static float clamp(float v) { return Math.max(MIN, Math.min(MAX, v)); }
+
+            static void load() {
+              try (var r = Files.newBufferedReader(FILE)) {
+                size = clamp(new Gson().fromJson(r, JsonObject.class).get("hitboxSize").getAsFloat());
+              } catch (Exception e) { save(); }
+            }
+
+            static void save() {
+              try {
+                Files.createDirectories(FILE.getParent());
+                Files.writeString(FILE, "{\"hitboxSize\": " + size + "}");
+              } catch (Exception ignored) { }
+            }
+
+            @Override
+            public void onInitialize() {
+              load();
+              CommandRegistrationCallback.EVENT.register((d, reg, env) -> d.register(Commands.literal("hitbox")
+                .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                .then(Commands.literal("size")
+                  .executes(c -> {
+                    c.getSource().sendSuccess(() -> Component.literal("Hitbox size is " + size), false);
+                    return 1;
+                  })
+                  .then(Commands.argument("amount", FloatArgumentType.floatArg(MIN, MAX))
+                    .executes(c -> {
+                      size = clamp(FloatArgumentType.getFloat(c, "amount"));
+                      save();
+                      c.getSource().sendSuccess(() -> Component.literal("Hitbox size set to " + size), true);
+                      return 1;
+                    })))));
+            }
+          }
+          EOF
+          cat > src/main/java/com/bundletweaks/mixin/EntityMixin.java <<'EOF'
+          package com.bundletweaks.mixin;
+
+          import com.bundletweaks.BundleTweaks;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.EntityDimensions;
+          import net.minecraft.world.entity.Pose;
+          import org.spongepowered.asm.mixin.*;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Entity.class)
+          public abstract class EntityMixin {
+            @Unique
+            private float bundletweaks$applied = 1.0f;
+
+            @Shadow
+            public abstract void refreshDimensions();
+
+            @Redirect(method = "refreshDimensions", at = @At(value = "INVOKE",
+              target = "Lnet/minecraft/world/entity/Entity;getDimensions(Lnet/minecraft/world/entity/Pose;)Lnet/minecraft/world/entity/EntityDimensions;"))
+            private EntityDimensions bundletweaks$scale(Entity self, Pose pose) {
+              EntityDimensions dims = self.getDimensions(pose);
+              float s = BundleTweaks.getSize();
+              return s == 1.0f ? dims : dims.scale(s);
+            }
+
+            @Inject(method = "tick", at = @At("HEAD"))
+            private void bundletweaks$refresh(CallbackInfo ci) {
+              float s = BundleTweaks.getSize();
+              if (s != bundletweaks$applied) {
+                bundletweaks$applied = s;
+                refreshDimensions();
+              }
+            }
+          }
+          EOF
+      - name: Build the mod
+        run: gradle build --no-daemon --stacktrace
+      - name: Publish the jar as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          JAR=$(ls build/libs/*.jar | grep -v -e '-sources' -e '-dev' | head -n 1)
+          gh release create "v1.0.0-build${{ github.run_number }}" "$JAR" \
+            --title "Bundle Tweaks 1.0.0 (build ${{ github.run_number }})" \
+            --notes "Minecraft 1.21.11, Fabric. Put the jar in your mods folder. Needs Fabric API."
