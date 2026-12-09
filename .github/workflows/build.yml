@@ -152,14 +152,28 @@ jobs:
             private float bundletweaks$applied = 1.0f;
 
             @Shadow
+            private float eyeHeight;
+
+            @Shadow
             public abstract void refreshDimensions();
 
             @Redirect(method = "refreshDimensions", at = @At(value = "INVOKE",
               target = "Lnet/minecraft/world/entity/Entity;getDimensions(Lnet/minecraft/world/entity/Pose;)Lnet/minecraft/world/entity/EntityDimensions;"))
-            private EntityDimensions bundletweaks$scale(Entity self, Pose pose) {
+            private EntityDimensions bundletweaks$grow(Entity self, Pose pose) {
               EntityDimensions dims = self.getDimensions(pose);
               float s = BundleTweaks.getSize();
-              return s == 1.0f ? dims : dims.scale(s);
+              if (s == 1.0f || dims.width() <= 0.0f || dims.height() <= 0.0f) return dims;
+              if (s < 1.0f) return EntityDimensions.scalable(dims.width() * s, dims.height() * s);
+              float add = s - 1.0f;
+              return EntityDimensions.scalable(dims.width() + add, dims.height() + add);
+            }
+
+            @Inject(method = "refreshDimensions", at = @At("TAIL"))
+            private void bundletweaks$keepEyeHeight(CallbackInfo ci) {
+              if (BundleTweaks.getSize() != 1.0f) {
+                Entity self = (Entity) (Object) this;
+                this.eyeHeight = self.getDimensions(self.getPose()).eyeHeight();
+              }
             }
 
             @Inject(method = "tick", at = @At("HEAD"))
